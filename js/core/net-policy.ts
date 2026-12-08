@@ -206,8 +206,9 @@ const NOT_PUBLIC: ReadonlyArray<readonly [string, number]> = [
 	["240.0.0.0", 4],      // reserved, and the broadcast address
 ];
 
+/** A dotted quad in its canonical form (decimal, no leading zeros: other spellings are not read alike by every parser) as a number. */
 function ip4Number(s: string): number | undefined {
-	const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+	const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(s);
 	if (!m) return;
 	const b = m.slice(1).map(Number);
 	if (b.some((x) => x > 255)) return;
@@ -220,7 +221,8 @@ const NOT_PUBLIC_RANGES = NOT_PUBLIC.map(([net, bits]) => [ip4Number(net)!, bits
  * Whether `host` is an IPv4 address on the public internet: false for
  * private, loopback, link-local (cloud metadata), shared, multicast,
  * documentation and reserved ranges, and for anything that is not a dotted
- * quad. As a policy, `({ host }) => isPublicAddress(host)` keeps a guest on
+ * quad in canonical form (as NetStack writes it: no leading zeros). As a
+ * policy, `({ host }) => isPublicAddress(host)` keeps a guest on
  * directBackend() off the host's own networks: `host` is the address the
  * connection goes to there. Not with Wisp, whose addresses are placeholders
  * in 198.18.0.0/15, nor with `connectByName` or a verdict that reroutes,

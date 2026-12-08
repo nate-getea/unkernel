@@ -473,12 +473,13 @@ test("isPublicAddress: public IPv4 only; private, loopback, link-local, shared, 
 	for (const a of ["0.0.0.0", "10.0.2.2", "10.255.255.255", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255",
 		"192.0.0.8", "192.0.2.1", "192.168.1.1", "198.18.0.7", "198.19.255.255", "198.51.100.1", "203.0.113.9", "224.0.0.251", "239.255.255.250", "240.0.0.1", "255.255.255.255"])
 		assert.equal(isPublicAddress(a), false, a);
-	for (const a of ["", "example.org", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4x", "::1", "2606:4700::1111", "::ffff:127.0.0.1", " 8.8.8.8"])
+	for (const a of ["", "example.org", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4x", "::1", "2606:4700::1111", "::ffff:127.0.0.1", " 8.8.8.8",
+		"012.0.0.1", "08.8.8.8", "1.1.1.01", "8.8.008.8", "00.0.0.0", "8.8.8.8\n", "１.1.1.1"])
 		assert.equal(isPublicAddress(a), false, JSON.stringify(a));
 });
 
 test("as a policy over the direct backend: a guest connection to the host's own network address is refused and never reaches the host", async () => {
-	const local = Object.values(networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal)?.address;
+	const local = Object.values(networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal && !isPublicAddress(i.address))?.address;
 	const sockets: import("node:net").Socket[] = [];
 	const srv = createServer((s) => { sockets.push(s); s.on("error", () => {}); });
 	await new Promise<void>((r) => srv.listen(0, "0.0.0.0", r));
