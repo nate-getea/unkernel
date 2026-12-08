@@ -55,9 +55,12 @@ export interface MountOptions {
 	 * another host): the restored guest's directories, current directories
 	 * included, and the files it has open keep their inode numbers wherever
 	 * the same path holds the same kind of file. The cost: every name is a
-	 * file of its own to the guest (hard links show as separate files), and
-	 * a file replaced at a path the guest has open is not told apart from
-	 * the one it opened. A snapshot restores only with the same setting.
+	 * file of its own to the guest (hard links show as separate files), a
+	 * file replaced at a path the guest has open is not told apart from the
+	 * one it opened, and a rename gives the file (or everything below a
+	 * renamed directory) new numbers, so a current directory there answers
+	 * ESTALE once the guest's attribute cache expires. A snapshot restores
+	 * only with the same setting.
 	 */
 	inodes?: "backend" | "path";
 }

@@ -305,12 +305,14 @@ parts that are easy to get wrong.
   so the sessions are quiet
   there; one that is not (`MountTable.snapshotBusy()`, through
   `VsockDevice.hostBusy`) makes the snapshot point busy. Per mount: its
-  path, read-only flag, export name, the vsock connection's ports and
+  path, read-only flag, `inodes: "path"` if set, export name, the vsock
+  connection's ports and
   credit counters (`Connection.saveState()`), msize and the fids (path,
   type, for an open file how it was opened and its qid.path, a directory
   listing being read). The files are not copied: `createKernel({
   restore, mounts })` must give a file system for each saved path,
-  read-only as saved (`snapshotMountMismatch()`, checked before boot;
+  read-only and with `inodes` as saved (`snapshotMountMismatch()`,
+  checked before boot;
   `vsock.raw` refuses such a snapshot). Before the kernel
   runs, `MountTable.restore()` serves each under the saved name on the
   connection `VsockHost.adopt()` takes over, opens the open files again
@@ -1504,6 +1506,15 @@ parts that are easy to get wrong.
   else a 63-bit hash of the path with the top bit set, which a rename
   changes. The export root always gets the hash: Linux keeps a mount's root
   inode, so a guest restored onto another host directory keeps its root.
+  A mount with `inodes: "path"` (`MountOptions.inodes`, `Export.byPath`)
+  gives every file the hash, so a restore onto a copy of the tree keeps
+  the guest's directories and open files (the reopen check then compares
+  hashes of the same path: only the type and write access count); the
+  directories' ids (`Fid.ids`, `dirId()`) stay the backend's. A rename
+  then changes a file's qid.path while the guest holds it: the guest's
+  revalidation (`v9fs_refresh_inode_dotl()` with metatimeout) leaves the
+  inode invalid, so a current directory renamed or below a renamed one
+  answers ESTALE for `.` after 1 s (2026-12-08).
   Readdir entries carry the same numbers (nodeFs lstats each entry, so
   `ls -i` matches `stat`). qid.version is the backend's
   `FsAttr.version`, else from mtime and size; a revalidation that sees it (or
