@@ -54,8 +54,8 @@ parts that are easy to get wrong.
   each entry (not a shared chunk) computes
   `new URL("./unkernel.wasm", import.meta.url)`, and that `dist/node.mjs`
   and `dist/cli.mjs` compute the package root (`new URL("..",
-  import.meta.url)`, for `fetchDistro()`) themselves. `dist/web.mjs` (not a
-  chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
+  String(import.meta.url))`, for `fetchDistro()`) themselves. `dist/web.mjs`
+  (not a chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
   imports `virgl.mjs` statically (only `createKernel({ gl })` imports it,
   by that URL), `dist/web.mjs` computes `new URL("./virgl.wasm",
   import.meta.url)` too, which it hands to virgl.mjs (`locateFile`) so
@@ -596,12 +596,17 @@ parts that are easy to get wrong.
   snapshot has `commit`) and posts `snapshot`. With `commit` the owner
   saves the mounts in `#commitHeld()`, while the kernel waits at its
   consistent point: the guest's side is quiet there, and the owner's is
-  unless a request is unanswered (`MountTable.snapshotBusy()`) or packets
-  it sent have not reached the kernel yet (the worker counts those it
-  delivered, `snapshot-held`'s `vsockIn`, against the owner's count);
+  unless a request is unanswered (`MountTable.snapshotBusy()`) or a packet
+  it sent on a mount's connection had not reached the kernel at the
+  snapshot point (`snapshot-held`'s `vsockIn`: the packets the kernel had
+  taken there, the worker's count less what its device still queues; the
+  owner keeps the ports of its latest 8192 packets to tell which
+  connections the others were on, and packets on other connections do
+  not count, since a restore resets those);
   either fails the commit, and the kernel goes on (a SnapshotCommitError,
   as a busy snapshot point inline). `test/api.test.ts` saves a held open
-  file and resumes it in a worker. The worker runs
+  file and resumes it in a worker, and commits while the owner streams to
+  a program's stdin. The worker runs
   `KernelInstance.snapshot()` and answers `snapshot-result` with the
   memory transferred (no second copy; shared from 2 GiB). Every `snapshot` is answered before
   `exit`: the exit waits for the snapshots in progress (at most 60 s of
@@ -770,7 +775,16 @@ parts that are easy to get wrong.
   performance.now() - epochMs`, is CPU 0's (one clock across Node's
   threads: a worker's value never ran ahead of the main thread's,
   2026-11-16). In worker mode the kernel worker starts the CPU threads
-  itself (`ServeKernelOptions.spawnCpu`). Exit terminates them.
+  itself (`ServeKernelOptions.spawnCpu`). The first `wasm_cpu_start`
+  also starts the threads of the CPUs after it, which instantiate the
+  module and wait on their `CpuInit.go` (a SharedArrayBuffer: the flag,
+  then the idle task) for their turn: the kernel brings its CPUs up one
+  after another, and a thread takes tens of milliseconds to start (about
+  75 ms for a Node worker from source, 2026-12-04). One that fails while
+  it waits (no JSPI in a worker) sets the flag to 2 instead of stopping
+  CPU 0; the host drops it and starts that CPU afresh at its turn (the
+  kernel may never ask: `maxcpus=`). Exit terminates them, waiting ones
+  too.
 - Defaults: the SDK and the CLI boot one CPU on the calling thread (the
   kwtest and abitest runs of testing.md expect the UP kernel), except a
   restore, which takes the snapshot's CPU count. For a host that serves other work, `worker:
@@ -1488,8 +1502,10 @@ parts that are easy to get wrong.
   and answers EILSEQ for such a link target.
 - Inode numbers: qid.path is the backend's (dev, ino) (dev << 40 xor ino),
   else a 63-bit hash of the path with the top bit set, which a rename
-  changes. Readdir entries carry the same numbers (nodeFs lstats each
-  entry, so `ls -i` matches `stat`). qid.version is the backend's
+  changes. The export root always gets the hash: Linux keeps a mount's root
+  inode, so a guest restored onto another host directory keeps its root.
+  Readdir entries carry the same numbers (nodeFs lstats each entry, so
+  `ls -i` matches `stat`). qid.version is the backend's
   `FsAttr.version`, else from mtime and size; a revalidation that sees it (or
   the size or mtime) change drops the file's cached pages. 0 makes the
   guest open the file P9L_DIRECT (no page cache; `fs/9p/fid.h`), which
@@ -2052,6 +2068,13 @@ parts that are easy to get wrong.
   directly, read-only). `HttpBase` with `strict` refuses a range whose
   total size or ETag (or Last-Modified) differs from what `open()` saw,
   so a changed image fails reads instead of mixing two images.
+  `ignoreValidator` (also in the `http` spec and `openDistroDisk()`; #239)
+  drops the validator from every check, strict or not, and from the
+  identity, and leaves the HTTP cache in its default mode: for hosts
+  whose edge nodes disagree on a file's ETag (GitHub Pages: its unpack
+  time, a second apart between nodes). Only the size then tells a
+  changed image, so it is safe with a URL that names one build (a
+  content hash in the file name).
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request
@@ -2136,9 +2159,9 @@ parts that are easy to get wrong.
   fails. Everything written goes to a unique name first and is renamed into
   place. Errors are `DistroFetchError` (`offline` when the
   network failed and nothing usable was cached). The package root and
-  version come from the entry's `new URL("..", import.meta.url)`. The web
-  entry has no downloader: GitHub release assets send no CORS headers, so a
-  page hosts its images and passes their URLs.
+  version come from the entry's `new URL("..", String(import.meta.url))`.
+  The web entry has no downloader: GitHub release assets send no CORS
+  headers, so a page hosts its images and passes their URLs.
 - `CowDisk` with a store loads lazily: memory holds only the blocks written
   since their last committed save. Writes to one block apply in submission
   order, so a stale fetch never overwrites a newer write.

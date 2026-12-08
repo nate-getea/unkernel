@@ -6,7 +6,7 @@
 // kernel is, how to read local files and how to start a worker. With
 // `worker: true` the kernel runs in a worker (worker-host.ts) instead.
 
-import type { BlockDevice, BlockStats } from "./block.ts";
+import { MAX_DEVS, type BlockDevice, type BlockStats } from "./block.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
@@ -20,7 +20,7 @@ import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialSta
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
-import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
+import { attachOn, connectOn, execOn, spawnOn, ttySessions, watchDefaultUser, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
 import { CommandTable, parseCommands, type CommandsOption, type HostCommand } from "./commands.ts";
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
@@ -32,8 +32,8 @@ import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStat
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
-import { buildDisks, buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
-import { openDistro, type DistroInfo, type DistroSource } from "./distro.ts";
+import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
+import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
 import { ConsoleOutput } from "./output.ts";
 import { snapshotCpuMismatch, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { checkWorkerOptions, createKernelInWorker, type WorkerKernel } from "./worker-host.ts";
@@ -109,7 +109,8 @@ export interface CreateKernelOptions {
 	 * FileDisk on Node, or your own BlockDevice), or specs (devices.ts:
 	 * plain data such as { kind: "file", path } on Node or { kind: "data",
 	 * template: "bundled" } in browsers), which the instance builds, owns
-	 * and closes at exit. Worker mode takes specs only.
+	 * and closes at exit. Worker mode takes specs only. The kernel takes at
+	 * most 16 (MAX_DEVS), the distro image included: more is a BootError.
 	 */
 	disks?: Array<BlockDevice | DiskSpec>;
 	/**
@@ -156,6 +157,16 @@ export interface CreateKernelOptions {
 	 * interpreter only.
 	 */
 	jit?: boolean;
+	/**
+	 * Guest address-space layout randomisation (ASLR): true appends
+	 * `kw.aslr=1` to the command line, which the bundled initramfs reads
+	 * (kernel.randomize_va_space 2, Linux's default). Default false: it
+	 * boots with ASLR off (0), so a program gets the same addresses in
+	 * every run, which kwemu runs faster (it reuses code compiled by
+	 * earlier processes) and more evenly. A kernel booted without the
+	 * bundled initramfs keeps Linux's default (on).
+	 */
+	aslr?: boolean;
 	/**
 	 * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
@@ -697,6 +708,15 @@ export function attachBluetoothController(host: Bluetooth, controller: NonNullab
 	host.attach(controller).catch((e) => log(`[bluetooth] ${(e as Error)?.message ?? e}`));
 }
 
+/** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
+async function closeDisk(d: BlockDevice): Promise<void> {
+	try {
+		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") c.close();
+		else await c.store?.close?.();
+	} catch {}
+}
+
 function isBackend(n: NetDevice | NetBackend): n is NetBackend {
 	return typeof (n as NetBackend).connect === "function" && typeof (n as NetDevice).send !== "function";
 }
@@ -964,13 +984,7 @@ export class KernelInstance implements KernelHandle {
 
 	async #closeDisks(): Promise<void> {
 		await this.settled();
-		for (const d of this.#owned) {
-			try {
-				const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
-				if (typeof c.close === "function") c.close();
-				else await c.store?.close?.();
-			} catch {}
-		}
+		for (const d of this.#owned) await closeDisk(d);
 	}
 
 	/** @internal Console output from the kernel. */
@@ -1214,6 +1228,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	if (opts.worker) {
 		checkWorkerOptions(platform, opts);
 		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
+		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.usb) attachUsbBackends(vm.usb, typeof opts.usb === "object" ? opts.usb.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
@@ -1243,21 +1258,19 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const devCtx = { module, log, onDiskError: (i: number, e: unknown) => { try { opts.onDiskError?.(i, e); } catch {} } };
 	if (opts.distro !== undefined && !initrd && opts.cmdline === undefined && !opts.restore)
 		throw new BootError("boot", "distro: the kernel has no initramfs to mount it (use the bundled kernel, unkernel.wasm, or pass initrd or cmdline)");
-	const distro = opts.distro === undefined ? undefined : await openDistro(opts.distro, platform.devices, devCtx, platform.distroSpec);
 	const items = opts.disks ?? [];
-	let built: Awaited<ReturnType<typeof buildDisks>>;
-	try {
-		built = await buildDisks(items, platform.devices, devCtx);
-	} catch (e) {
-		if (distro?.owned) distro.disk.close();
-		throw e;
-	}
+	const { distro, ...built } = await openDisks(opts.distro, items, platform.devices, devCtx, platform.distroSpec);
 	const { skipped } = built;
 	const owned = built.disks.filter((d) => !items.includes(d));
 	if (distro?.owned) owned.push(distro.disk);
 	const disks = distro ? [distro.disk, ...built.disks] : built.disks;
-	const cmdline = opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
-		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init");
+	if (disks.length > MAX_DEVS) {
+		await Promise.all(owned.map(closeDisk));
+		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
+	}
+	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init"))
+		+ (opts.aslr ? " kw.aslr=1" : "");
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;
@@ -1355,6 +1368,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 	instance.attachTailscale(tailscale);
 	if (vsock) instance.attachVsock(vsock);
+	if (vsock && distro) watchDefaultUser(vsock, log);
 	instance.attachSerial(serialHost);
 	if (serialHost) attachSerialBackends(serialHost, serialOpt?.attach, log);
 	instance.attachBluetooth(btHost);
