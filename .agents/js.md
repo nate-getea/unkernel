@@ -81,7 +81,8 @@ parts that are easy to get wrong.
 
 ## Behaviour to keep
 
-- `createKernel()` (`js/core/instance.ts`) wraps the `Kernel` class
+- `createKernel()` (`js/core/create-kernel.ts`, booting through
+  `js/core/instance.ts`) wraps the `Kernel` class
   (`js/core/kernel.ts`: imports, JSPI, IRQs). With no `kernel` option it
   loads the bundle, with no `distro` it boots the base shell
   (busybox, the kw tools, kwtty; kernel/guest.md), and with no `net`
@@ -182,8 +183,8 @@ parts that are easy to get wrong.
   snapshot, when a task does not park (the error names it), when block,
   net, vsock or shm queues are not empty at that point, or a 9p request
   is in flight (`VsockDevice.blocker()`), and while a mount or unmount
-  runs (`MountTable.snapshotBlocker()`; in worker mode also while anything
-  is mounted, unless the snapshot has `commit`: Host file systems below).
+  runs (`MountTable.snapshotBlocker()`); mounted host file systems do not
+  refuse it, inline or in worker mode (Host file systems below).
   `createKernel({ restore })` checks the CPU count
   (`snapshotCpuMismatch()`: every task resumes on the CPU it ran on, so a
   snapshot needs exactly its own count; `cpus` defaults to the
@@ -243,7 +244,10 @@ parts that are easy to get wrong.
   mtime; HttpBase: URL, size, ETag). A disk without these methods (a
   custom BlockDevice) makes `snapshot()` reject. The distro image
   (Disks, below) is the snapshot's first disk; its identity is its
-  content (`DistroDisk`), with the underlying disk's stamp.
+  content (`DistroDisk`), with the underlying disk's stamp, or the
+  image's SHA-256 when the caller gives one (a `file` or `http` spec's
+  `sha256`, `openDistroDisk()`'s), so the snapshot restores with the same
+  image from another place.
 - Devices in snapshots (`Kernel.saveDevices()`/`restoreDevices()`): each
   host class has `saveState()` and `restoreState()` for what the kernel
   told it once and does not tell a restored host again. A key in
@@ -297,8 +301,8 @@ parts that are easy to get wrong.
   `test/api.test.ts` restores glimmer mid-test (picture, open devices,
   stream, a key) and a machine with network and vsock (old sessions end;
   wget, exec() and fetch() work after).
-- Host file systems in snapshots (mounts.ts, 9p.ts; in worker mode with
-  `commit`, below): inline the 9p server runs on the kernel's thread, so
+- Host file systems in snapshots (mounts.ts, 9p.ts; in worker mode saved
+  on the owner, below): inline the 9p server runs on the kernel's thread, so
   `VsockDevice.saveState()` saves the mounts at the snapshot point
   (`VsockSnapshot.mounts`: `MountTable.save()`). Every guest task is
   parked and a 9p request holds its task (killable wait) until answered,
@@ -330,6 +334,19 @@ parts that are easy to get wrong.
   session on a real VsockHost (GuestVsock: the guest's end of the vsock
   protocol), and `test/api.test.ts` a process with files open on a nodeFs
   mount, and a MemoryFs mount, across a restore.
+  What a restore guarantees, and what it does not: no dirty data is lost
+  or carried, because the mount's writes are unbuffered (Cache mode
+  below: each write(2) has reached the file system before the guest
+  continues, and a shared writable mmap is refused), so the snapshot holds
+  no data the file system lacks. The guest's cached pages and attributes
+  come back as they were; a file changed on the host meanwhile shows its
+  new content once the guest has run 1 s (`metatimeout`: a getattr then
+  drops the pages of a changed file), not at the first read; there is no
+  other invalidation. Locks are the guest kernel's own (the server answers
+  every lock request granted), so they stay in the saved memory and nothing
+  on the host side holds or loses them. A mount whose file system is not
+  given fails the restore, naming the path; there is no empty read-only
+  stand-in.
 - Any host that instantiates the kernel itself must provide the three
   `unkernel.kw_host_jit_*` imports (caps returning 0 is enough), and the
   display, input, sound, camera, vsock, shm, virtio and serial imports (kernel/devices.md;
@@ -519,10 +536,11 @@ parts that are easy to get wrong.
 - Works on Node and in browsers, with disks, network, display, evdev,
   sound, the camera, vsock, shm, serial ports and USB. Owner side `js/core/worker-host.ts`
   (`WorkerKernel`), worker side `js/core/worker-serve.ts` (`serveKernel()`,
-  which calls `createKernelOn()`, so defaults, progress and errors match
-  inline mode), messages `js/core/worker-protocol.ts`; all universal, no
-  DOM. Bindings (`Platform.spawnWorker`): Node `js/node/worker.ts` and
-  `worker-entry.ts`; browsers `js/web/worker.ts` (a module Web Worker) and
+  which calls `bootWorkerKernel()` in `instance.ts` and shares the local
+  boot with inline mode). The owner entry in `create-kernel.ts` starts the
+  worker and renderer hosts. Messages are in `js/core/worker-protocol.ts`.
+  These modules stay platform-neutral. Bindings (`Platform.spawnWorker`):
+  Node `js/node/worker.ts` and `worker-entry.ts`; browsers `js/web/worker.ts` (a module Web Worker) and
   `web-worker-entry.ts`, with `js/web/platform.ts` (shared by `js/web.ts`
   and `web/src/sdk.ts`). `autoMemoryMiB()` reads `navigator`, so it runs
   on the owner's thread and goes in the boot message.
@@ -558,11 +576,14 @@ parts that are easy to get wrong.
   (CPU threads, below).
 - `ConsoleOutput` (`output.ts`, the `output` stream and `onOutput()` of
   both modes) keeps up to 1 MiB for a stream nobody has read yet. It
-  drops old chunks by index: `Array.shift()` on that array (some 300k
-  chunks of a line or less) copied it every time, so once 1 MiB was out
-  every chunk cost about 100 µs. A UP kernel inline in the CLI (which
-  only uses `onOutput`) took 95 s for `seq 1 300000` instead of 6.3 s
-  (2026-11-17).
+  copies chunks under 1 KiB into 4 KiB blocks: the console writes mostly
+  a byte or two at a time, and a chunk kept on its own costs some 230
+  bytes of heap (1 MiB of one-byte chunks held 246 MiB, and the stream's
+  first read of 100,000 of them took 13 s, 2026-12-10). It drops old
+  chunks by index: `Array.shift()` on an array of some 300k chunks copied
+  it every time, so once 1 MiB was out every chunk cost about 100 µs. A
+  UP kernel inline in the CLI (which only uses `onOutput`) took 95 s for
+  `seq 1 300000` instead of 6.3 s (2026-11-17).
 - Measuring console speed: keep a consumer's per-chunk cost constant.
   Appending each chunk to one string and slicing its end flattens the
   whole string every chunk, which made `seq 1 200000` on CPU 1 (one
@@ -592,11 +613,13 @@ parts that are easy to get wrong.
   write the store (an OpfsDisk: its requests in flight finish, its files are
   flushed and closed, later requests fail); `exportDisk(i)` returns
   `exportParts()` (CowDisk or OpfsDisk).
-- Snapshots in worker mode: `WorkerKernel.snapshot()` checks the mounts
-  here (the 9p servers run on the owner, which the worker's snapshot
-  point cannot save, so it refuses while anything is mounted unless the
-  snapshot has `commit`) and posts `snapshot`. With `commit` the owner
-  saves the mounts in `#commitHeld()`, while the kernel waits at its
+- Snapshots in worker mode: the 9p servers run on the owner, which the
+  worker's snapshot point cannot save, so a snapshot with anything
+  mounted goes the way of `commit`: `WorkerKernel.snapshot()` without a
+  `commit` or `hold` of the caller's makes its own (a commit that keeps
+  the snapshot, a hold that answers "stop" for `stop` and "continue"
+  otherwise, `dropCaches` as for a plain snapshot) and posts `snapshot`.
+  The owner saves the mounts in `#commitHeld()`, while the kernel waits at its
   consistent point: the guest's side is quiet there, and the owner's is
   unless a request is unanswered (`MountTable.snapshotBusy()`) or a packet
   it sent on a mount's connection had not reached the kernel at the
@@ -605,12 +628,31 @@ parts that are easy to get wrong.
   owner keeps the ports of its latest 8192 packets to tell which
   connections the others were on, and packets on other connections do
   not count, since a restore resets those);
-  either fails the commit, and the kernel goes on (a SnapshotCommitError,
-  as a busy snapshot point inline). `test/api.test.ts` saves a held open
-  file and resumes it in a worker, and commits while the owner streams to
-  a program's stdin. The worker runs
+  either fails the commit, and the kernel goes on (a SnapshotCommitError
+  with `commit`; without it a plain Error `snapshot: host file systems: ...`,
+  as a busy snapshot point inline: the owner records the reason on the
+  snapshot's waiter, `busy`, and rejects with it for its `own` commit; no
+  message is parsed). A guest task inside a 9p request the
+  host has not answered does not park: that rejects too (`snapshot: ...
+  did not park`), as inline; try again. Such a snapshot waits as a commit
+  does: the kernel stays at the snapshot point until its disks are durable
+  (`Kernel.holdForCommit()`) and the owner has saved the mounts, not just
+  for the copy as a plain snapshot without mounts, and its clocks advance by
+  that wait; a disk that fails or takes longer than `commitTimeoutMs` (30 s)
+  rejects it with a SnapshotCommitError, the kernel going on.
+  `test/api.test.ts` saves a held open file with `commit`, and with `stop`
+  and without (two mounts, an append file, a working directory, a file
+  deleted or changed on the host meanwhile, a request held back) and
+  resumes them in a worker, and commits while the owner streams to a
+  program's stdin. The worker runs
   `KernelInstance.snapshot()` and answers `snapshot-result` with the
-  memory transferred (no second copy; shared from 2 GiB). Every `snapshot` is answered before
+  memory transferred (no second copy; shared from 2 GiB). A shared copy cannot
+  be detached: it is freed only once both threads have collected their
+  objects for it, the owner's and the worker's, so back to back snapshots
+  of such a machine can hold two copies for a while (the page cannot make
+  the worker's engine collect). A copy that cannot be allocated refuses
+  the snapshot (`snapshot: the memory could not be copied (...)`), before
+  any disk is sealed, and the guest goes on. Every `snapshot` is answered before
   `exit`: the exit waits for the snapshots in progress (at most 60 s of
   awake time, `awakeTimeout()`), answers any still open as failed, then
   waits for saves in flight (at most 10 s of awake time). With a wall-clock
@@ -637,7 +679,15 @@ parts that are easy to get wrong.
   `transferRestore: true` (WorkerOption) the caller's buffer is handed
   over and detached, for a snapshot read for one boot (the CLI's
   `--restore`, the page); a shared memory (2 GiB or more) is posted as it
-  is. A snapshot from either mode resumes in either
+  is, and with `transferRestore` the caller's view is replaced by an empty
+  one; a second restore of such a snapshot is refused (`snapshot: its
+  memory is empty`). The worker drops its reference once the kernel's
+  memory holds the snapshot, so a restored tab keeps one copy, not two
+  (once the worker's engine collects). Neither `bootLocalKernel()` (its
+  closures keep its scope) nor `Kernel` (KernelConfig.restore) keeps the
+  snapshot after the boot, in either mode: a caller that drops its own
+  leaves it to the collector (`test/api.test.ts`).
+  A snapshot from either mode resumes in either
   (`test/api.test.ts`: a worker's snapshot resumed inline and in a worker,
   one with a data disk resumed in a worker, saved again there and resumed
   inline).
@@ -647,8 +697,8 @@ parts that are easy to get wrong.
   yields), so everything the owner sends waits for that unless the shared
   transport carries it.
   - Display: frames are "latest frame", sent against credits (at most 2,
-    each carrying a buffer to reuse). The worker copies packed XRGB rows;
-    the owner converts to RGBA, off the kernel's thread. No OffscreenCanvas
+    each carrying a buffer to reuse). The worker copies packed rows in the
+    display's format; the owner converts to RGBA, off the kernel's thread. No OffscreenCanvas
     in the worker: it would make `frame()` platform-dependent and draw on
     the kernel's thread. The `display` size function stays on the owner.
   - `evdev` is `RemoteEvdev`: InputHost's methods forwarded in order to
@@ -671,7 +721,7 @@ parts that are easy to get wrong.
   so input lands in the same slice. Idle: `poll_oneoff` calls `idle()`
   (sets IDLE, then checks the doorbell; the owner bumps the doorbell, then
   checks IDLE, both seq-cst) and the owner posts one `kick` per idle wait.
-  Frames: a SharedArrayBuffer per display size, three XRGB slots as a
+  Frames: a SharedArrayBuffer per display size, three slots as a
   triple buffer (the worker never touches the front slot). A failed
   allocation falls back to credits. shm reads go through a third ring
   (`SHM_HEAD`), answered by a "shm-read" message posted from the clock
@@ -727,7 +777,7 @@ parts that are easy to get wrong.
     serves in about 1 ms.
 - vsock in a worker: the protocol (VsockHost) runs on the owner, so
   `WorkerKernel.vsock` is the same object as inline; the worker's kernel
-  only passes packets (`createKernelOn` with `vsock: { raw }`), in order.
+  only passes packets (`bootWorkerKernel` with `vsock: { raw }`), in order.
   Credit bounds what is in flight. The owner's packets reach the kernel
   through the shared transport's ring (at its next clock read; as
   messages they waited for its yield, up to 20 ms under load: 2026-11-22,
@@ -806,7 +856,9 @@ parts that are easy to get wrong.
   memory never grows): a new `DataView` per `clock_time_get` made
   `clock_gettime` on CPU 1 cost 500 ns against CPU 0's 365
   (2026-11-16; 358 with the shared view). Its
-  `proc_exit` posts the exit; any device import is a kernel bug on that
+  `proc_exit` posts the exit; kwblk's submit serves reads of the disks in
+  `CpuInit.blocks` (Disks: other CPUs' reads) and answers the rest with
+  `SUBMIT_DEFER`; any other device import is a kernel bug on that
   CPU and ends the session ("fatal", naming it). After an exit, a trap or
   a fatal error it also sets the stop IPI (bit 26) in CPU 0's word
   (`CpuInit.irqWord0`) and notifies it: CPU 0's host takes the message
@@ -890,7 +942,9 @@ parts that are easy to get wrong.
   (CPU 0's `Kernel` and `runCpu()` both answer it): the host forgets
   that resumer, whose stack never runs again (kernel/smp.md).
 - Devices stay with CPU 0's `Kernel`: the kernel calls every device
-  import there (kernel/smp.md, Devices), and the host reads and writes
+  import there (kernel/smp.md, Devices), except kwblk's reads of an
+  `F_ANY_CPU` disk, which another CPU's `runCpu()` serves itself
+  (`DirectBlocks`), and the host reads and writes
   their memory (block data, pixels, shm pages, PCM) while other CPUs run.
   Every IRQ bit goes through `Kernel.setIrqBits` (`BlockHost.raise()`
   too): a plain read-modify-write of `wasm_host_irqs` would drop an IPI
@@ -1821,7 +1875,7 @@ parts that are easy to get wrong.
   -EPROTO (logged, 20 per device), a device gone -ESHUTDOWN for
   everything in flight, a missing isochronous method -ENOSYS.
 - Worker mode: UsbDevice and UsbHost are in the kernel's worker
-  (`createKernelOn` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
+  (`bootWorkerKernel` with `usb.bridge`, `UsbWorkerSide`); the owner's API is
   `UsbRemote` (`WorkerKernel.usb`), "usb" messages both ways. attach() asks
   the backend's `workerKey()` (WebUsbBackend: its ids, when no other
   granted device has the same); with one, the worker opens the device
@@ -2086,6 +2140,23 @@ parts that are easy to get wrong.
   time, a second apart between nodes). Only the size then tells a
   changed image, so it is safe with a URL that names one build (a
   content hash in the file name).
+- Other CPUs' reads (SMP): a disk whose `directRead()` gives a spec
+  (a read-only `FileDisk`: `{ kind: "fd", fd }`, worker threads share the
+  process's descriptors; `DistroDisk` passes its inner disk's on) gets
+  `F_ANY_CPU` in `wasm_driver_block_info`. `spawnCpuThread()` hands those
+  disks to each CPU (`CpuInit.blocks`), whose host opens them through
+  `CpuHooks.openDirectRead` (Node: `cpu-entry.ts` and
+  `js/node/fd-read.ts`; browsers give none) and serves their reads with
+  `DirectBlocks` on its own thread; anything else, and a disk it cannot
+  open, is `SUBMIT_DEFER`, which kwblk sends to CPU 0 (kernel/smp.md,
+  Devices). Each CPU counts its reads in `CpuInit.blockCounters`;
+  `stats().block` adds them (`direct`, also in `reads` and `bytesRead`;
+  `BlockHost.stats` alone has only CPU 0's). Those reads bypass `read()`,
+  so a `FileDisk` subclass that overrides `read()` gets no spec unless
+  it overrides `directRead()` too.
+  `test/api.test.ts` ("SMP: a read-only file disk is read by the reading
+  CPU's host") checks the data from both CPUs, `direct`, and a writable
+  disk beside it, inline and in worker mode.
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request

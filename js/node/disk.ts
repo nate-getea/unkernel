@@ -3,9 +3,10 @@
 // kwblk backends that need Node (see core/block.ts for the protocol).
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, type BlockDevice, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
+import { BaseDisk, CowDisk, F_FLUSH, FlushTracker, HttpBase, type BlockDevice, type DirectReadSpec, type DiskBase, type DiskSnapshotState } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
 import { readKwsparse } from "../core/kwsparse.ts";
+import { readFd } from "./fd-read.ts";
 
 /** Size rounded down to whole sectors (not `& ~511`: that is 32-bit and breaks at 2 GiB and above). */
 const sectors = (n: number) => Math.floor(n / 512) * 512;
@@ -118,12 +119,18 @@ export class FileDisk implements BlockDevice {
 		return this.flushes.whenFlushed(after);
 	}
 
+	/**
+	 * A read-only image: other CPUs' hosts read it through the same
+	 * descriptor (worker threads share them), bypassing read(). So a subclass
+	 * that overrides read() gets no spec unless it overrides this too.
+	 */
+	directRead(): DirectReadSpec | undefined {
+		if (!this.readOnly || this.read !== FileDisk.prototype.read) return undefined;
+		return { kind: "fd", fd: this.fd };
+	}
+
 	read(off: number, views: Uint8Array[]): void {
-		for (const v of views) {
-			const done = readAt(this.fd, v, off);
-			if (done < v.length) v.fill(0, done);
-			off += v.length;
-		}
+		readFd(this.fd, off, views);
 	}
 
 	write(off: number, views: Uint8Array[]): void {
@@ -198,11 +205,12 @@ export async function openDisk(spec: string, { snapshot = false, readOnly = fals
  * the read-only disk createKernel({ distro }) takes, for a caller that
  * needs the disk before booting (snapshotDiskMismatch(); the distro is the
  * snapshot's first disk). createKernel({ distro: path }) opens it the same way.
+ * `sha256` (the image's, hex) is the stamp a snapshot records (distro.ts).
  */
-export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(src: string, { prefetch, ignoreValidator, log, sha256 }: { prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 	const dev = /^https?:\/\//.test(src) ? new BaseDisk(await HttpBase.open(src, { strict: true, prefetch, ignoreValidator, log })) : new FileDisk(src, { readOnly: true });
 	try {
-		return await DistroDisk.open(dev, { name: src, log });
+		return await DistroDisk.open(dev, { name: src, log, sha256 });
 	} catch (e) {
 		if (dev instanceof FileDisk) dev.close();
 		throw e;
